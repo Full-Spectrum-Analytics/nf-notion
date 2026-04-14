@@ -1,9 +1,21 @@
-# Ignore Gradle project-specific cache directory
-.gradle
-.idea
-.nextflow*
+# Gradle
+.gradle/
+build/
+out/
 
-# Ignore Gradle build output directory
-build
-work
-out
+# IDE
+.idea/
+*.iml
+
+# Nextflow runtime
+.nextflow*
+work/
+results/
+
+# macOS
+.DS_Store
+
+# Validation runtime artifacts (pipeline runs generate these)
+validation/.nextflow*
+validation/work/
+validation/results/
