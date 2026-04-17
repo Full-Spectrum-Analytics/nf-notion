@@ -256,6 +256,7 @@ class NotionObserverTest extends Specification {
         0 * client.appendBlockChildren(_, _)  // no failures, no error section
     }
 
+
     def 'onFlowComplete populates per-process toggle by deleting placeholder then appending'() {
         given:
         def client = Mock(NotionClient)
@@ -272,7 +273,12 @@ class NotionObserverTest extends Specification {
 
         then:
         1 * client.deleteBlock('ph') >> true
-        1 * client.appendBlockChildren('tg', { (it as List).size() == 2 })
+        // New layout: one table block containing a header row + one row per process.
+        1 * client.appendBlockChildren('tg', { List blocks ->
+            blocks.size() == 1 &&
+            (blocks[0] as Map).type == 'table' &&
+            (((blocks[0] as Map).table as Map).children as List).size() == 3  // header + 2 rows
+        })
     }
 
     // ─── live-update throttling ───────────────────────────────────────────

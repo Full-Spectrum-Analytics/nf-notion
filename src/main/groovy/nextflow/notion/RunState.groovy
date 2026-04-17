@@ -40,7 +40,10 @@ class RunState {
     final AtomicInteger completed = new AtomicInteger(0)
 
     // ── per-process breakdown ─────────────────────────────────────────────
-    final Map<String, int[]> perProcess = new ConcurrentHashMap<>()
+    // Each slot: [0]=succeeded, [1]=failed, [2]=cached, [3]=durationSumMillis,
+    //            [4]=durationSampleCount. Using a long[] keeps atomic updates trivial
+    //            under the existing synchronized block without adding a value class.
+    final Map<String, long[]> perProcess = new ConcurrentHashMap<>()
 
     // ── failed task detail, rendered on error ─────────────────────────────
     final List<FailedTask> failures = Collections.synchronizedList([] as List<FailedTask>)
@@ -63,20 +66,42 @@ class RunState {
         return startTimeMillis > 0 ? (System.currentTimeMillis() - startTimeMillis) : 0L
     }
 
-    /** Record a per-process outcome. Each slot: [0]=succeeded, [1]=failed, [2]=cached. */
-    void recordProcess(String name, int slot) {
+    /**
+     * Record a per-process outcome. {@code slot}: 0=succeeded, 1=failed, 2=cached.
+     * {@code durationMillis} is added to the running total used to compute the
+     * per-process average shown in the completion summary; pass a non-positive
+     * value (e.g. cached tasks with no runtime) to increment only the counter.
+     */
+    void recordProcess(String name, int slot, long durationMillis) {
         if (!name) return
-        perProcess.computeIfAbsent(name, { new int[3] })
+        perProcess.computeIfAbsent(name, { new long[5] })
         synchronized (perProcess) {
             perProcess[name][slot]++
+            if (durationMillis > 0) {
+                perProcess[name][3] += durationMillis
+                perProcess[name][4]++
+            }
         }
+    }
+
+    /** Backwards-compatible overload for call sites that don't have a duration. */
+    void recordProcess(String name, int slot) {
+        recordProcess(name, slot, 0L)
     }
 
     Map<String, Map> perProcessAsMap() {
         def out = [:] as Map<String, Map>
         synchronized (perProcess) {
             perProcess.each { name, slots ->
-                out[name] = [succeeded: slots[0], failed: slots[1], cached: slots[2]]
+                long durSum   = slots[3]
+                long durCount = slots[4]
+                out[name] = [
+                    succeeded    : (int) slots[0],
+                    failed       : (int) slots[1],
+                    cached       : (int) slots[2],
+                    avgMillis    : durCount > 0 ? (long)(durSum / durCount) : 0L,
+                    durationCount: (int) durCount
+                ]
             }
         }
         return out

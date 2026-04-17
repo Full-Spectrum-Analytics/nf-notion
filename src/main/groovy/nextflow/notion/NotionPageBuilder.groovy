@@ -161,6 +161,12 @@ class NotionPageBuilder {
         blocks << heading2('Overview')
         blocks << buildOverviewTable(info)
 
+        // 2b. Paths — rendered as standalone code blocks (not table cells) so Notion
+        //     surfaces its hover "copy" button. Tables only contain rich_text, so to
+        //     get a copy affordance on long filesystem paths we have to break out of
+        //     the table. Each path gets a small label paragraph above it.
+        blocks.addAll(buildPathBlocks(info))
+
         // 3. Optional Seqera bookmark
         if (info.seqeraRunUrl) {
             blocks << [
@@ -217,19 +223,17 @@ class NotionPageBuilder {
     /**
      * Build the overview as a 2-column Notion table block. Each present field
      * becomes a row; the label cell is bold with an emoji prefix, the value cell
-     * is plain for strings and {@code code}-annotated for paths so long
-     * filesystem paths don't wrap awkwardly.
+     * is plain text. Filesystem paths are rendered separately via
+     * {@link #buildPathBlocks} so their copy affordance (Notion's hover-copy on
+     * code blocks) works — table cells don't support nested code blocks.
      */
     private static Map buildOverviewTable(RunInfo info) {
         def rows = [] as List<Map>
-        addOverviewRow(rows, '📦', 'Pipeline',    info.pipelineName,    false)
-        addOverviewRow(rows, '🏷️', 'Revision',    info.revision,        false)
-        addOverviewRow(rows, '⚡', 'Nextflow',    info.nextflowVersion, false)
-        addOverviewRow(rows, '👤', 'Launched by', info.launchUser,      false)
-        addOverviewRow(rows, '🕐', 'Started',     info.startIso,        false)
-        addOverviewRow(rows, '📂', 'Project dir', info.projectDir,      true)
-        addOverviewRow(rows, '📁', 'Work dir',    info.workDir,         true)
-        addOverviewRow(rows, '📤', 'Output dir',  info.outputDir,       true)
+        addOverviewRow(rows, '📦', 'Pipeline',    info.pipelineName)
+        addOverviewRow(rows, '🏷️', 'Revision',    info.revision)
+        addOverviewRow(rows, '🍏', 'Nextflow',    info.nextflowVersion)
+        addOverviewRow(rows, '👤', 'Launched by', info.launchUser)
+        addOverviewRow(rows, '🕐', 'Started',     info.startIso)
 
         // Notion rejects a table with zero rows — emit a single row with a gentle
         // "no metadata resolved" hint so the page never renders a broken block.
@@ -242,15 +246,38 @@ class NotionPageBuilder {
         return tableBlock(2, rows)
     }
 
-    private static void addOverviewRow(List<Map> rows, String emoji, String label, String value, boolean codeStyle) {
+    private static void addOverviewRow(List<Map> rows, String emoji, String label, String value) {
         if (!value) return
-        def valueRt = codeStyle
-            ? [[type: 'text', text: [content: value], annotations: [code: true]]]
-            : [[type: 'text', text: [content: value]]]
         rows << tableRow([
             [[type: 'text', text: [content: "${emoji}  ${label}".toString()], annotations: [bold: true]]],
-            valueRt as List<Map>
+            [[type: 'text', text: [content: value]]] as List<Map>
         ])
+    }
+
+    /**
+     * Render each present filesystem path as {@code [label paragraph, code block]},
+     * returning a flat block list. The code block is what gives the user Notion's
+     * hover-copy button — table cells would not. Missing paths are skipped so the
+     * list collapses cleanly on partial metadata.
+     */
+    private static List<Map> buildPathBlocks(RunInfo info) {
+        def out = [] as List<Map>
+        addPathPair(out, '📂', 'Project dir', info.projectDir)
+        addPathPair(out, '📁', 'Work dir',    info.workDir)
+        addPathPair(out, '📤', 'Output dir',  info.outputDir)
+        return out
+    }
+
+    private static void addPathPair(List<Map> out, String emoji, String label, String value) {
+        if (!value) return
+        // Label paragraph: emoji + bold gray caption, kept tight against the code block below.
+        out << paragraph([
+            [type: 'text', text: [content: "${emoji}  ".toString()]],
+            [type: 'text', text: [content: label], annotations: [bold: true, color: 'gray']]
+        ])
+        // Code block: "plain text" language so paths aren't syntax-highlighted but
+        // still get the hover-copy affordance.
+        out << codeBlock('plain text', value)
     }
 
     // ─── status callout ───────────────────────────────────────────────────
@@ -337,11 +364,20 @@ class NotionPageBuilder {
 
     /**
      * List of blocks to append via {@code PATCH /blocks/{page_id}/children} when
-     * a run fails: heading, copy-friendly callout, one code block per failed task,
-     * and a summary paragraph if {@code tasks.size() > maxErrors}.
+     * a run fails: heading, copy-friendly callout, one collapsible toggle per
+     * failed task, and a summary paragraph if {@code tasks.size() > maxErrors}.
      *
-     * The caller is responsible for batching the result via {@link #chunkBlocks(List)}
-     * if needed (a single task failure fits well under 100 blocks).
+     * <p>Each per-task toggle is titled with a semantic icon ({@code 🧠} for
+     * OOM-likely exit 137, {@code ⏰} for timeout-likely 124/143, {@code ❌}
+     * otherwise), the process name, exit code, and duration. Inside the toggle
+     * is a small metadata table plus a {@code shell} code block holding the
+     * stderr tail — collapsed by default so a 30-failure run doesn't drown the
+     * page.</p>
+     *
+     * <p>The caller is responsible for batching the result via
+     * {@link #chunkBlocks(List)} if needed. Each failed task is one top-level
+     * block (the toggle); its nested table + code block don't count against
+     * the 100-child-per-request limit.</p>
      */
     static List<Map> buildErrorBlocks(List<FailedTask> tasks, int maxErrors) {
         def blocks = [] as List<Map>
@@ -350,7 +386,7 @@ class NotionPageBuilder {
             object : 'block',
             type   : 'callout',
             callout: [
-                rich_text: splitRichText('Share this section with your bioinformatician — each code block below contains one failed task with its exit code, work dir, and stderr tail.'),
+                rich_text: splitRichText('Share this section with your bioinformatician — each toggle below holds one failed task with its exit code, work dir, and stderr tail. Icons hint at the failure mode: 🧠 out-of-memory · ⏰ timeout · 🛑 signalled · ❌ generic.'),
                 icon     : [type: 'emoji', emoji: '📤'],
                 color    : 'red_background'
             ]
@@ -358,7 +394,7 @@ class NotionPageBuilder {
 
         def shown = Math.min(tasks.size(), maxErrors)
         for (int i = 0; i < shown; i++) {
-            blocks << buildErrorCodeBlock(tasks[i])
+            blocks << buildErrorToggle(tasks[i])
         }
 
         if (tasks.size() > maxErrors) {
@@ -370,21 +406,84 @@ class NotionPageBuilder {
         return blocks
     }
 
-    private static Map buildErrorCodeBlock(FailedTask task) {
-        def body = new StringBuilder()
-        body << "Process: ${task.process ?: '(unknown)'}\n"
-        body << "Exit: ${task.exitCode != null ? task.exitCode : '(unknown)'}\n"
-        body << "Work dir: ${task.workDir ?: '(unknown)'}\n\n"
-        body << (task.stderrTail ?: '(no stderr captured)')
+    /**
+     * Exit-code to emoji mapping for the Errors toggle titles. These map to the
+     * conventions bench scientists and sysadmins already recognise:
+     * <ul>
+     *   <li>{@code 137} — SIGKILL by OOM killer → 🧠</li>
+     *   <li>{@code 124} — GNU coreutils {@code timeout} default → ⏰</li>
+     *   <li>{@code 143} — SIGTERM (often scheduler-initiated cancel) → 🛑</li>
+     *   <li>anything else / missing → ❌</li>
+     * </ul>
+     */
+    static String errorIconFor(Integer exitCode) {
+        if (exitCode == null) return '❌'
+        switch (exitCode.intValue()) {
+            case 137: return '🧠'
+            case 124: return '⏰'
+            case 143: return '🛑'
+            default : return '❌'
+        }
+    }
+
+    private static Map buildErrorToggle(FailedTask task) {
+        def icon = errorIconFor(task.exitCode)
+        def exitStr = task.exitCode != null ? "exit ${task.exitCode}" : 'exit unknown'
+        def durStr = task.durationMillis > 0 ? "  ·  ${formatDuration(task.durationMillis)}" : ''
+
+        // Rich title: red bold process name, gray exit + duration metadata.
+        def titleRt = [
+            [type: 'text', text: [content: "${icon}  ".toString()]],
+            [type: 'text',
+                text: [content: (task.process ?: '(unknown)').toString()],
+                annotations: [bold: true, color: 'red']],
+            [type: 'text',
+                text: [content: "  ·  ${exitStr}${durStr}".toString()],
+                annotations: [color: 'gray']]
+        ] as List<Map>
+
+        def children = [] as List<Map>
+        children << buildErrorMetadataTable(task)
+        children << codeBlock('shell', task.stderrTail ?: '(no stderr captured)')
 
         return [
             object: 'block',
-            type  : 'code',
-            code  : [
-                language : 'shell',
-                rich_text: splitRichText(body.toString())
+            type  : 'toggle',
+            toggle: [
+                rich_text: titleRt,
+                children : children
             ]
         ]
+    }
+
+    private static Map buildErrorMetadataTable(FailedTask task) {
+        def rows = [] as List<Map>
+        addErrorRow(rows, 'Task',     task.taskName, true)
+        addErrorRow(rows, 'Attempt',  task.attempt != null ? task.attempt.toString() : null, false)
+        addErrorRow(rows, 'Exit',     task.exitCode != null ? task.exitCode.toString() : null, false)
+        addErrorRow(rows, 'Duration', task.durationMillis > 0 ? formatDuration(task.durationMillis) : null, false)
+        addErrorRow(rows, 'Work dir', task.workDir, true)
+        if (rows.isEmpty()) {
+            // Notion rejects empty tables — fall back to a "no metadata" row so the
+            // block still renders when every trace field was missing.
+            rows << tableRow([
+                [[type: 'text', text: [content: 'Metadata'], annotations: [bold: true]]],
+                [[type: 'text', text: [content: '(trace fields unavailable)'],
+                    annotations: [italic: true, color: 'gray']]]
+            ])
+        }
+        return tableBlock(2, rows)
+    }
+
+    private static void addErrorRow(List<Map> rows, String label, String value, boolean codeStyle) {
+        if (!value) return
+        def valueRt = codeStyle
+            ? [[type: 'text', text: [content: value], annotations: [code: true]]]
+            : [[type: 'text', text: [content: value]]]
+        rows << tableRow([
+            [[type: 'text', text: [content: label], annotations: [bold: true]]],
+            valueRt as List<Map>
+        ])
     }
 
     // ─── final properties update ──────────────────────────────────────────
@@ -421,24 +520,80 @@ class NotionPageBuilder {
 
     /**
      * Children to append to the "Per-process details" toggle when the run
-     * completes. One bulleted item per process, ordered by insertion.
+     * completes. A single 3-column table (Process · Outcomes · Avg duration)
+     * with colored rich-text count chips — failed counts are bolded red so the
+     * eye lands on problems first, cached counts are blue, zeros fade to gray.
+     *
+     * <p>Each row's stats map is the shape returned by
+     * {@link RunState#perProcessAsMap()}: {@code succeeded}, {@code failed},
+     * {@code cached}, {@code avgMillis}, {@code durationCount}.</p>
      */
     static List<Map> buildPerProcessToggleChildren(Map<String, Map> perProcess) {
-        def items = [] as List<Map>
+        if (!perProcess) return []
+        def rows = [] as List<Map>
+
+        // Header row styled to match the rest of the page's tables.
+        rows << tableRow([
+            [[type: 'text', text: [content: 'Process'],      annotations: [bold: true]]],
+            [[type: 'text', text: [content: 'Outcomes'],     annotations: [bold: true]]],
+            [[type: 'text', text: [content: 'Avg duration'], annotations: [bold: true]]]
+        ])
+
         perProcess.each { name, stats ->
-            def s = stats.get('succeeded', 0)
-            def f = stats.get('failed', 0)
-            def c = stats.get('cached', 0)
-            def line = "${name}  —  succeeded: ${s}, failed: ${f}, cached: ${c}".toString()
-            items << [
-                object: 'block',
-                type  : 'bulleted_list_item',
-                bulleted_list_item: [
-                    rich_text: [[type: 'text', text: [content: line]]]
-                ]
-            ]
+            int s = (stats.get('succeeded') ?: 0) as int
+            int f = (stats.get('failed')    ?: 0) as int
+            int c = (stats.get('cached')    ?: 0) as int
+            long avgMs = (stats.get('avgMillis') ?: 0L) as long
+            int durCount = (stats.get('durationCount') ?: 0) as int
+
+            def processCell = [[
+                type: 'text',
+                text: [content: (name ?: '(unknown)').toString()],
+                annotations: [code: true]
+            ]] as List<Map>
+
+            def outcomesCell = [] as List<Map>
+            outcomesCell << countChip('✅', s, 'succeeded', 'green')
+            outcomesCell << separatorChip()
+            outcomesCell << countChip('❌', f, 'failed', 'red', f > 0)
+            outcomesCell << separatorChip()
+            outcomesCell << countChip('💾', c, 'cached', 'blue')
+
+            def avgCell = durCount > 0
+                ? [[type: 'text',
+                    text: [content: formatDuration(avgMs)],
+                    annotations: [code: true]]] as List<Map>
+                : [[type: 'text',
+                    text: [content: '—'],
+                    annotations: [italic: true, color: 'gray']]] as List<Map>
+
+            rows << tableRow([processCell, outcomesCell, avgCell])
         }
-        return items
+
+        return [tableBlock(3, rows)]
+    }
+
+    /**
+     * Colored rich_text span for one outcome count, e.g. {@code "✅ 3 succeeded"}.
+     * Zero counts render in gray so non-events fade into the background;
+     * non-zero failures are bolded to pull the eye.
+     */
+    private static Map countChip(String emoji, int value, String label, String color, boolean bold = false) {
+        def ann = [color: (value == 0 ? 'gray' : color)] as Map<String, Object>
+        if (bold) ann['bold'] = true
+        return [
+            type: 'text',
+            text: [content: "${emoji} ${value} ${label}".toString()],
+            annotations: ann
+        ] as Map<String, Object>
+    }
+
+    private static Map separatorChip() {
+        return [
+            type: 'text',
+            text: [content: '  ·  '],
+            annotations: [color: 'gray']
+        ] as Map<String, Object>
     }
 
     // ─── helpers: rich text, blocks, chunking ─────────────────────────────
@@ -534,5 +689,331 @@ class NotionPageBuilder {
             type     : 'table_row',
             table_row: [cells: cells]
         ]
+    }
+
+    // ─── additional view payloads ────────────────────────────────────────
+
+    /**
+     * Definitions for additional views created alongside the default table.
+     * Each entry builds a {@code POST /views} body given the database ID,
+     * data source ID, and a name→propertyId map.
+     *
+     * <p>All views are free-tier compatible (timeline, calendar, chart).
+     * View creation is best-effort — failures are silently skipped.</p>
+     */
+    /**
+     * @param preferredChart {@code "status"} (donut, default) or {@code "duration"} (column).
+     *        Free-tier Notion allows only one chart view, so the preferred chart is created
+     *        first to ensure it's the one that "sticks".
+     */
+    static List<Map> buildAdditionalViews(String databaseId, String dataSourceId,
+                                          Map<String, String> propIds, String preferredChart) {
+        def views = [] as List<Map>
+
+        // 1. Timeline — Gantt chart of runs, Started → Ended
+        def startedId = propIds['Started']
+        def endedId = propIds['Ended']
+        if (startedId) {
+            def timelineCfg = [
+                type            : 'timeline',
+                date_property_id: startedId
+            ] as Map<String, Object>
+            if (endedId) {
+                timelineCfg['end_date_property_id'] = endedId
+            }
+            views << [
+                database_id   : databaseId,
+                data_source_id: dataSourceId,
+                name          : 'Timeline',
+                type          : 'timeline',
+                configuration : timelineCfg
+            ]
+        }
+
+        // 2. Calendar — runs by start date
+        if (startedId) {
+            views << [
+                database_id   : databaseId,
+                data_source_id: dataSourceId,
+                name          : 'Calendar',
+                type          : 'calendar',
+                configuration : [
+                    type            : 'calendar',
+                    date_property_id: startedId
+                ]
+            ]
+        }
+
+        // 3. Chart — free-tier workspaces can only render one standalone chart view,
+        //    and the dashboard (enterprise-only) already contains both breakdowns as
+        //    widgets. So we emit exactly one standalone chart, chosen by
+        //    {@code preferredChart}, to avoid redundant clutter for enterprise users.
+        def statusId = propIds['Status']
+        def pipelineId = propIds['Pipeline']
+        def durationId = propIds['Duration (min)']
+        Map chart = null
+        if (preferredChart == 'duration' && pipelineId && durationId) {
+            chart = buildDurationChartView(databaseId, dataSourceId, pipelineId, durationId, statusId)
+        } else if (statusId) {
+            chart = buildStatusChartView(databaseId, dataSourceId, statusId)
+        } else if (pipelineId && durationId) {
+            // preferredChart='status' but no Status property — fall back to duration so
+            // the user still gets at least one chart view.
+            chart = buildDurationChartView(databaseId, dataSourceId, pipelineId, durationId, null)
+        }
+        if (chart) views << chart
+
+        return views
+    }
+
+    private static Map buildStatusChartView(String databaseId, String dataSourceId, String statusId) {
+        return [
+            database_id   : databaseId,
+            data_source_id: dataSourceId,
+            name          : 'Runs by Status',
+            type          : 'chart',
+            configuration : [
+                type            : 'chart',
+                chart_type      : 'column',
+                x_axis          : [
+                    type       : 'select',
+                    property_id: statusId,
+                    sort       : [type: 'manual']
+                ],
+                y_axis          : [
+                    aggregator: 'count'
+                ],
+                color_theme     : 'colorful',
+                show_data_labels: true,
+                axis_labels     : 'both'
+            ]
+        ] as Map<String, Object>
+    }
+
+    private static Map buildDurationChartView(String databaseId, String dataSourceId,
+                                              String pipelineId, String durationId, String statusId) {
+        def cfg = [
+            type            : 'chart',
+            chart_type      : 'column',
+            x_axis          : [
+                type       : 'select',
+                property_id: pipelineId,
+                sort       : [type: 'descending']
+            ],
+            y_axis          : [
+                aggregator : 'average',
+                property_id: durationId
+            ],
+            color_theme     : 'colorful',
+            show_data_labels: true,
+            axis_labels     : 'both',
+            group_style     : 'normal'
+        ] as Map<String, Object>
+        if (statusId) {
+            cfg['stack_by'] = [
+                type       : 'select',
+                property_id: statusId,
+                sort       : [type: 'manual']
+            ]
+        }
+        return [
+            database_id   : databaseId,
+            data_source_id: dataSourceId,
+            name          : 'Duration by Pipeline',
+            type          : 'chart',
+            configuration : cfg
+        ] as Map<String, Object>
+    }
+
+    // ─── dashboard ────────────────────────────────────────────────────────
+
+    /**
+     * Body for {@code POST /views} that creates the top-level <em>Dashboard</em>
+     * view on the runs database. Dashboards are a paid-plan Notion feature; on
+     * free-tier workspaces the API rejects this request and the plugin falls back
+     * to the individual chart views created by {@link #buildAdditionalViews}.
+     *
+     * <p>Once the dashboard exists, widget views are attached to it by posting
+     * further views whose parent is {@code view_id} (the dashboard's ID) rather
+     * than {@code database_id} — see {@link #buildDashboardWidgets}.</p>
+     */
+    static Map buildDashboardPayload(String databaseId, String dataSourceId) {
+        return [
+            database_id   : databaseId,
+            data_source_id: dataSourceId,
+            name          : 'Dashboard',
+            type          : 'dashboard'
+        ] as Map<String, Object>
+    }
+
+    /**
+     * Widget view payloads to attach to an existing dashboard. Each widget uses
+     * {@code view_id} (the dashboard ID) as its parent rather than
+     * {@code database_id}.
+     *
+     * <p>The widget set mirrors the free-tier standalone charts ("Runs by Status",
+     * "Duration by Pipeline") and adds trend widgets plotted over {@code Started}:
+     * run volume, failure volume, and average duration. Widgets for which the
+     * required property IDs aren't available are silently omitted.</p>
+     */
+    static List<Map> buildDashboardWidgets(String dashboardViewId, String dataSourceId,
+                                           Map<String, String> propIds) {
+        def widgets = [] as List<Map>
+
+        def statusId = propIds['Status']
+        def pipelineId = propIds['Pipeline']
+        def startedId = propIds['Started']
+        def durationId = propIds['Duration (min)']
+        def tasksFailedId = propIds['Tasks failed']
+
+        // 1. Runs by Status — same as the free-tier standalone chart, count grouped by Status.
+        if (statusId) {
+            widgets << [
+                view_id       : dashboardViewId,
+                data_source_id: dataSourceId,
+                name          : 'Runs by Status',
+                type          : 'chart',
+                configuration : [
+                    type            : 'chart',
+                    chart_type      : 'donut',
+                    x_axis          : [
+                        type       : 'select',
+                        property_id: statusId,
+                        sort       : [type: 'manual']
+                    ],
+                    y_axis          : [
+                        aggregator: 'count'
+                    ],
+                    color_theme     : 'colorful',
+                    show_data_labels: true
+                ]
+            ]
+        }
+
+        // 2. Duration by Pipeline — avg duration per pipeline, stacked by Status.
+        if (pipelineId && durationId) {
+            def cfg = [
+                type            : 'chart',
+                chart_type      : 'column',
+                x_axis          : [
+                    type       : 'select',
+                    property_id: pipelineId,
+                    sort       : [type: 'descending']
+                ],
+                y_axis          : [
+                    aggregator : 'average',
+                    property_id: durationId
+                ],
+                color_theme     : 'colorful',
+                show_data_labels: true,
+                axis_labels     : 'both',
+                group_style     : 'normal'
+            ] as Map<String, Object>
+            if (statusId) {
+                cfg['stack_by'] = [
+                    type       : 'select',
+                    property_id: statusId,
+                    sort       : [type: 'manual']
+                ]
+            }
+            widgets << [
+                view_id       : dashboardViewId,
+                data_source_id: dataSourceId,
+                name          : 'Duration by Pipeline',
+                type          : 'chart',
+                configuration : cfg
+            ]
+        }
+
+        // 3. Run volume over time — weekly count of runs, stacked by Status.
+        if (startedId) {
+            def cfg = [
+                type            : 'chart',
+                chart_type      : 'column',
+                x_axis          : [
+                    type       : 'date',
+                    property_id: startedId,
+                    group_by   : 'week',
+                    sort       : [type: 'ascending']
+                ],
+                y_axis          : [
+                    aggregator: 'count'
+                ],
+                color_theme     : 'colorful',
+                show_data_labels: false,
+                axis_labels     : 'both',
+                group_style     : 'normal'
+            ] as Map<String, Object>
+            if (statusId) {
+                cfg['stack_by'] = [
+                    type       : 'select',
+                    property_id: statusId,
+                    sort       : [type: 'manual']
+                ]
+            }
+            widgets << [
+                view_id       : dashboardViewId,
+                data_source_id: dataSourceId,
+                name          : 'Run volume (weekly)',
+                type          : 'chart',
+                configuration : cfg
+            ]
+        }
+
+        // 4. Failures over time — monthly sum of Tasks failed.
+        if (startedId && tasksFailedId) {
+            widgets << [
+                view_id       : dashboardViewId,
+                data_source_id: dataSourceId,
+                name          : 'Failed tasks (monthly)',
+                type          : 'chart',
+                configuration : [
+                    type            : 'chart',
+                    chart_type      : 'line',
+                    x_axis          : [
+                        type       : 'date',
+                        property_id: startedId,
+                        group_by   : 'month',
+                        sort       : [type: 'ascending']
+                    ],
+                    y_axis          : [
+                        aggregator : 'sum',
+                        property_id: tasksFailedId
+                    ],
+                    color_theme     : 'colorful',
+                    show_data_labels: true,
+                    axis_labels     : 'both'
+                ]
+            ]
+        }
+
+        // 5. Average duration over time — weekly trend of avg run duration.
+        if (startedId && durationId) {
+            widgets << [
+                view_id       : dashboardViewId,
+                data_source_id: dataSourceId,
+                name          : 'Avg duration (weekly)',
+                type          : 'chart',
+                configuration : [
+                    type            : 'chart',
+                    chart_type      : 'line',
+                    x_axis          : [
+                        type       : 'date',
+                        property_id: startedId,
+                        group_by   : 'week',
+                        sort       : [type: 'ascending']
+                    ],
+                    y_axis          : [
+                        aggregator : 'average',
+                        property_id: durationId
+                    ],
+                    color_theme     : 'colorful',
+                    show_data_labels: true,
+                    axis_labels     : 'both'
+                ]
+            ]
+        }
+
+        return widgets
     }
 }

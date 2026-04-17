@@ -152,6 +152,140 @@ class DefaultNotionClientTest extends Specification {
         seen[1] == [m: 'PATCH', p: '/blocks/block-1']
     }
 
+    // ─── retry-with-backoff ────────────────────────────────────────────────
+
+    /**
+     * Harness that drives the retry loop via a scripted sequence of
+     * {@code doRequest} outcomes. {@code computeBackoffMillis} is forced to 0
+     * so the suite stays fast regardless of attempt count.
+     */
+    private static DefaultNotionClient clientWithScript(List<Object> script) {
+        def it = script.iterator()
+        return new DefaultNotionClient('tok', D, D, false) {
+            @Override protected Map doRequest(String m, String p, Map b) {
+                def next = it.next()
+                if (next instanceof Throwable) throw (Throwable) next
+                return (Map) next
+            }
+            @Override protected long computeBackoffMillis(DefaultNotionClient.RetryableException re, int attempt) {
+                return 0L
+            }
+        }
+    }
+
+    def 'request retries on 429 and succeeds on subsequent attempt'() {
+        given:
+        def script = [
+                new DefaultNotionClient.RetryableException(0, '429 rate-limited'),
+                new DefaultNotionClient.RetryableException(0, '429 rate-limited'),
+                [id: 'ok'] as Map
+        ]
+        def c = clientWithScript(script)
+
+        expect:
+        c.createPage([foo: 'bar']) == [id: 'ok']
+    }
+
+    def 'request retries on 503 and succeeds on subsequent attempt'() {
+        given:
+        def c = clientWithScript([
+                new DefaultNotionClient.RetryableException(0, '503 transient server error'),
+                [id: 'ok'] as Map
+        ])
+
+        expect:
+        c.getDatabase('db-1') == [id: 'ok']
+    }
+
+    def 'request retries on network IOException wrapped as RetryableException'() {
+        given:
+        def c = clientWithScript([
+                new DefaultNotionClient.RetryableException(0, 'network error (ConnectException): refused'),
+                [id: 'ok'] as Map
+        ])
+
+        expect:
+        c.updateBlock('b1', [paragraph: [:]]) == [id: 'ok']
+    }
+
+    def 'request gives up after MAX_RETRIES on persistent transient failure'() {
+        given:
+        // 1 initial attempt + 3 retries = 4 failures total; 5th element would succeed
+        // but must never be consumed because we should bail after MAX_RETRIES.
+        def fail = new DefaultNotionClient.RetryableException(0, '503 transient server error')
+        def c = clientWithScript([fail, fail, fail, fail, [id: 'never'] as Map])
+
+        expect:
+        c.createPage([:]) == null
+    }
+
+    def 'request passes non-retryable exceptions through to the fail-safe catch and returns null'() {
+        given:
+        def c = clientWithScript([new RuntimeException('boom')])
+
+        expect:
+        c.createPage([:]) == null
+    }
+
+    def 'computeBackoffMillis honours Retry-After when set and caps at 60s'() {
+        given:
+        def c = new DefaultNotionClient('tok', D, D, false)
+
+        when: 'server sent Retry-After: 3'
+        def short_ = c.computeBackoffMillis(new DefaultNotionClient.RetryableException(3, '429'), 1)
+
+        then:
+        // 3s + up to 500ms jitter
+        short_ >= 3_000L
+        short_ <= 3_500L
+
+        when: 'server sent Retry-After: 90 — capped at 60s'
+        def capped = c.computeBackoffMillis(new DefaultNotionClient.RetryableException(90, '429'), 1)
+
+        then:
+        capped >= 60_000L
+        capped <= 60_500L
+    }
+
+    def 'computeBackoffMillis uses exponential backoff when no Retry-After is provided'() {
+        given:
+        def c = new DefaultNotionClient('tok', D, D, false)
+        def noHint = new DefaultNotionClient.RetryableException(0, '503')
+
+        expect:
+        // attempt 1 → base 500ms + up to 250ms jitter → [500, 750)
+        // attempt 2 → base 1000ms + up to 500ms jitter → [1000, 1500)
+        // attempt 3 → base 2000ms + up to 1000ms jitter → [2000, 3000)
+        // attempt 10 → base capped at 10000ms + up to 5000ms jitter → [10000, 15000)
+        def a1 = c.computeBackoffMillis(noHint, 1)
+        def a2 = c.computeBackoffMillis(noHint, 2)
+        def a3 = c.computeBackoffMillis(noHint, 3)
+        def a10 = c.computeBackoffMillis(noHint, 10)
+        a1 >= 500 && a1 < 750
+        a2 >= 1_000 && a2 < 1_500
+        a3 >= 2_000 && a3 < 3_000
+        a10 >= 10_000 && a10 < 15_000   // capped, never grows unbounded
+    }
+
+    def 'interrupted during retry sleep returns null and restores the interrupt flag'() {
+        given:
+        // Real Thread.sleep (computeBackoffMillis returns non-zero). We interrupt
+        // the current thread BEFORE the call so sleep() throws immediately.
+        def c = new DefaultNotionClient('tok', D, D, false) {
+            @Override protected Map doRequest(String m, String p, Map b) {
+                throw new DefaultNotionClient.RetryableException(1, '429 rate-limited')
+            }
+        }
+        Thread.currentThread().interrupt()
+
+        when:
+        def result = c.createPage([:])
+
+        then:
+        result == null
+        Thread.interrupted()   // clears + asserts the interrupt flag was set
+    }
+
     def 'permanentlyFailed flag short-circuits all subsequent calls'() {
         given:
         def c = new DefaultNotionClient('tok', D, D, false)

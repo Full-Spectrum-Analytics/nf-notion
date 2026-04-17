@@ -82,7 +82,7 @@ class NotionObserver implements TraceObserver {
                 databaseManager = new NotionDatabaseManager(client)
             }
 
-            dataSourceId = databaseManager.resolveDataSourceId(config.parentPage, config.databaseId, config.databaseName)
+            dataSourceId = databaseManager.resolveDataSourceId(config.parentPage, config.databaseId, config.databaseName, config.preferredChart)
             if (!dataSourceId) {
                 log.warn 'nf-notion: could not resolve Notion data source — plugin disabled for this run'
                 return
@@ -127,13 +127,14 @@ class NotionObserver implements TraceObserver {
             if (state == null) return
             state.completed.incrementAndGet()
             String processName = trace?.get('process') as String
+            long realtime = extractRealtimeMillis(trace)
             if (isFailed(trace)) {
                 state.failed.incrementAndGet()
-                state.recordProcess(processName, 1)
+                state.recordProcess(processName, 1, realtime)
                 captureFailure(trace)
             } else {
                 state.succeeded.incrementAndGet()
-                state.recordProcess(processName, 0)
+                state.recordProcess(processName, 0, realtime)
             }
             scheduleLiveUpdate()
         } catch (Exception e) { log.debug("nf-notion: onProcessComplete error", e) }
@@ -145,9 +146,25 @@ class NotionObserver implements TraceObserver {
             if (state == null) return
             state.cached.incrementAndGet()
             state.completed.incrementAndGet()
-            state.recordProcess(trace?.get('process') as String, 2)
+            // Cached tasks don't re-run, so realtime is usually 0 — pass it through anyway
+            // in case the executor populates it from the original run's resume metadata.
+            state.recordProcess(trace?.get('process') as String, 2, extractRealtimeMillis(trace))
             scheduleLiveUpdate()
         } catch (Exception e) { log.debug("nf-notion: onProcessCached error", e) }
+    }
+
+    /**
+     * Milliseconds the task spent actually running. Nextflow exposes this as
+     * {@code realtime} (wall clock inside the container) and falls back to
+     * {@code duration} (submit→complete span). Returns 0 if neither is usable.
+     */
+    private static long extractRealtimeMillis(TraceRecord trace) {
+        if (trace == null) return 0L
+        def rt = trace.get('realtime')
+        if (rt instanceof Number) return ((Number) rt).longValue()
+        def dur = trace.get('duration')
+        if (dur instanceof Number) return ((Number) dur).longValue()
+        return 0L
     }
 
     @Override
@@ -326,10 +343,13 @@ class NotionObserver implements TraceObserver {
     private void captureFailure(TraceRecord trace) {
         if (trace == null) return
         def ft = new FailedTask(
-            process : trace.get('process') as String,
-            exitCode: trace.get('exit') != null ? (trace.get('exit') as Integer) : null,
-            workDir : trace.get('workdir') as String,
-            stderrTail: extractStderrTail(trace)
+            process       : trace.get('process') as String,
+            taskName      : trace.get('name') as String,
+            exitCode      : trace.get('exit') != null ? (trace.get('exit') as Integer) : null,
+            attempt       : trace.get('attempt') != null ? (trace.get('attempt') as Integer) : null,
+            workDir       : trace.get('workdir') as String,
+            durationMillis: extractRealtimeMillis(trace),
+            stderrTail    : extractStderrTail(trace)
         )
         state.failures << ft
     }
@@ -368,9 +388,9 @@ class NotionObserver implements TraceObserver {
     }
 
     private RunInfo buildRunInfo(Session sess) {
-        def meta = sess?.workflowMetadata
+        def meta = sess?.workflowMetadata as nextflow.script.WorkflowMetadata
         def info = new RunInfo()
-        info.pipelineName = (meta?.manifest?.name ?: meta?.repository ?: meta?.projectName) as String
+        info.pipelineName = resolvePipelineName(meta)
         info.runName = meta?.runName as String
         def commitId = meta?.commitId as String
         info.revision = commitId ? commitId.take(7) : (meta?.revision as String)
@@ -388,6 +408,42 @@ class NotionObserver implements TraceObserver {
         } catch (Exception ignore) {}
         if (config?.includeConfig) info.configExcerpt = buildConfigExcerpt(sess)
         return info
+    }
+
+    /**
+     * Resolve a human-friendly pipeline name from workflow metadata.
+     *
+     * <p>Resolution order:</p>
+     * <ol>
+     *   <li>{@code manifest.name} — set explicitly in {@code nextflow.config} by the
+     *       pipeline author (all nf-core pipelines have this).</li>
+     *   <li>{@code repository} — the git remote URL for pipelines fetched from GitHub/GitLab.</li>
+     *   <li>{@code projectDir} directory name — for local scripts, the containing directory
+     *       (e.g. {@code "my-pipeline"}) is more meaningful than the script filename
+     *       ({@code "main.nf"}) which {@code projectName} returns.</li>
+     *   <li>{@code projectName} — last resort; for local scripts this is just the script
+     *       filename.</li>
+     * </ol>
+     */
+    private static String resolvePipelineName(nextflow.script.WorkflowMetadata meta) {
+        if (meta == null) return null
+        try {
+            def manifestName = meta.manifest?.name as String
+            if (manifestName) return manifestName
+            def repo = meta.repository as String
+            if (repo) return repo
+            // For local scripts projectName == scriptName == "main.nf", so prefer
+            // the project directory name which is usually more descriptive.
+            def projectDir = meta.projectDir
+            if (projectDir != null) {
+                def dirName = projectDir.fileName?.toString()
+                if (dirName && dirName != '.' && dirName != '/') return dirName
+            }
+            return meta.projectName as String
+        } catch (Exception ignore) {
+            try { return meta.projectName as String }
+            catch (Exception ignore2) { return null }
+        }
     }
 
     private static String formatStart(Object start) {

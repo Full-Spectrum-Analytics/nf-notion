@@ -110,7 +110,7 @@ class NotionPageBuilderTest extends Specification {
         children.any { (it as Map).type == 'divider' }
     }
 
-    def 'overview table has one row per non-null RunInfo field with emoji-bolded label + code-annotated path values'() {
+    def 'overview table holds text fields; paths are rendered as separate code blocks for copy affordance'() {
         given:
         def info = new RunInfo(
                 pipelineName: 'nf-core/rnaseq',
@@ -125,30 +125,60 @@ class NotionPageBuilderTest extends Specification {
 
         when:
         def payload = NotionPageBuilder.buildInitialPagePayload('ds', info, false)
-        def table = (payload.children as List).find { (it as Map).type == 'table' } as Map
+        def children = payload.children as List
+        def table = children.find { (it as Map).type == 'table' } as Map
         def rows = (table.table as Map).children as List
 
         then:
-        rows.size() == 8   // every field present
+        // Table now holds only the 5 non-path fields; paths moved out of the table.
+        rows.size() == 5
         def labels = rows.collect { row ->
             def cell = ((((row as Map).table_row as Map).cells as List)[0] as List)[0] as Map
             (cell.text as Map).content as String
         }
         labels.any { it.contains('Pipeline') }
-        labels.any { it.contains('Work dir') }
-        // Label cells are bold
+        labels.any { it.contains('Started') }
+        !labels.any { it.contains('Work dir') }
+        // Label cells remain bold
         rows.every { row ->
             def cell = ((((row as Map).table_row as Map).cells as List)[0] as List)[0] as Map
             (cell.annotations as Map)?.bold == true
         }
-        // Path-valued rows use code annotation on the value cell
-        def workRow = rows.find { row ->
-            def label = ((((((row as Map).table_row as Map).cells as List)[0] as List)[0] as Map).text as Map).content as String
-            label.contains('Work dir')
-        } as Map
-        def workValueCell = ((((workRow.table_row as Map).cells as List)[1] as List)[0] as Map)
-        (workValueCell.annotations as Map)?.code == true
-        (workValueCell.text as Map).content == '/work'
+
+        // Each path is a label paragraph followed by a plain-text code block, so the
+        // Notion UI renders a hover "copy" button beside each value.
+        def codeBlocks = children.findAll { (it as Map).type == 'code' }
+        def pathCodeBlocks = codeBlocks.findAll { ((it as Map).code as Map).language == 'plain text' }
+        pathCodeBlocks.size() == 3
+        def pathValues = pathCodeBlocks.collect { (((it as Map).code as Map).rich_text as List)[0].text.content }
+        pathValues.contains('/proj')
+        pathValues.contains('/work')
+        pathValues.contains('/out')
+
+        // The paragraph immediately preceding the first path code block is the label paragraph
+        def tableIdx = children.findIndexOf { (it as Map).type == 'table' }
+        def labelParagraph = children[tableIdx + 1] as Map
+        labelParagraph.type == 'paragraph'
+        def labelRt = (labelParagraph.paragraph as Map).rich_text as List
+        def labelText = labelRt.collect { ((it as Map).text as Map).content as String }.join('')
+        labelText.contains('Project dir')
+        // Label is bold + gray for a caption-like feel
+        def boldPart = labelRt.find { ((it as Map).annotations as Map)?.bold == true } as Map
+        (boldPart.annotations as Map).color == 'gray'
+    }
+
+    def 'overview skips path blocks when paths are null'() {
+        given:
+        def info = new RunInfo(pipelineName: 'p', startIso: '2026-04-13T10:00:00+01:00')
+
+        when:
+        def payload = NotionPageBuilder.buildInitialPagePayload('ds', info, false)
+        def children = payload.children as List
+
+        then:
+        // No plain-text code blocks emitted when projectDir/workDir/outputDir are all null
+        !children.any { (it as Map).type == 'code' &&
+                        ((it as Map).code as Map).language == 'plain text' }
     }
 
     def 'overview table emits a friendly fallback row when RunInfo has no fields'() {
@@ -337,31 +367,63 @@ class NotionPageBuilderTest extends Specification {
         !full.contains('█')
     }
 
-    def 'buildErrorBlocks emits intro callout + one code block per task'() {
+    def 'buildErrorBlocks emits intro callout + one toggle per task with metadata table + stderr code'() {
         given:
         def tasks = [
-                new FailedTask(process: 'ALIGN', exitCode: 1, workDir: '/w/aa', stderrTail: 'boom'),
-                new FailedTask(process: 'QUANT', exitCode: 137, workDir: '/w/bb', stderrTail: 'oom')
+                new FailedTask(process: 'ALIGN', taskName: 'ALIGN (1)', exitCode: 1, attempt: 1,
+                               workDir: '/w/aa', durationMillis: 45_000L, stderrTail: 'boom'),
+                new FailedTask(process: 'QUANT', taskName: 'QUANT (3)', exitCode: 137, attempt: 1,
+                               workDir: '/w/bb', durationMillis: 120_000L, stderrTail: 'oom')
         ]
 
         when:
         def blocks = NotionPageBuilder.buildErrorBlocks(tasks, 10)
 
         then:
-        blocks.size() >= 3
+        blocks.size() == 4   // heading + callout + 2 toggles
         (blocks[0] as Map).type == 'heading_2'
         (blocks[1] as Map).type == 'callout'
         ((blocks[1] as Map).callout as Map).color == 'red_background'
 
-        def codeBlocks = blocks.findAll { (it as Map).type == 'code' }
-        codeBlocks.size() == 2
-        codeBlocks.every { ((it as Map).code as Map).language == 'shell' }
-        def firstCode = (((codeBlocks[0] as Map).code as Map).rich_text as List)[0]
-        def content = ((firstCode as Map).text as Map).content as String
-        content.contains('ALIGN')
-        content.contains('Exit: 1')
-        content.contains('/w/aa')
-        content.contains('boom')
+        def toggles = blocks.findAll { (it as Map).type == 'toggle' }
+        toggles.size() == 2
+
+        // First toggle — generic failure
+        def t1 = (toggles[0] as Map).toggle as Map
+        def t1Title = (t1.rich_text as List).collect { (((it as Map).text as Map).content as String) }.join('')
+        t1Title.startsWith('❌')
+        t1Title.contains('ALIGN')
+        t1Title.contains('exit 1')
+        t1Title.contains('45s')
+
+        // Toggle children: metadata table + shell code block
+        def t1Children = t1.children as List
+        (t1Children[0] as Map).type == 'table'
+        ((t1Children[0] as Map).table as Map).table_width == 2
+        def t1Code = (t1Children[1] as Map)
+        t1Code.type == 'code'
+        (t1Code.code as Map).language == 'shell'
+        (((t1Code.code as Map).rich_text as List)[0] as Map).text.content == 'boom'
+
+        // Second toggle — exit 137 → OOM icon
+        def t2Title = ((toggles[1] as Map).toggle as Map).rich_text as List
+        def t2Joined = t2Title.collect { (((it as Map).text as Map).content as String) }.join('')
+        t2Joined.startsWith('🧠')
+        t2Joined.contains('exit 137')
+        t2Joined.contains('2m 0s')
+    }
+
+    def 'errorIconFor maps exit codes to semantic icons'() {
+        expect:
+        NotionPageBuilder.errorIconFor(exit) == icon
+
+        where:
+        exit | icon
+        137  | '🧠'
+        124  | '⏰'
+        143  | '🛑'
+        1    | '❌'
+        null | '❌'
     }
 
     def 'buildErrorBlocks caps at maxErrors and adds summary paragraph'() {
@@ -374,7 +436,7 @@ class NotionPageBuilderTest extends Specification {
         def blocks = NotionPageBuilder.buildErrorBlocks(tasks, 3)
 
         then:
-        blocks.findAll { (it as Map).type == 'code' }.size() == 3
+        blocks.findAll { (it as Map).type == 'toggle' }.size() == 3
         def summary = blocks.find { (it as Map).type == 'paragraph' } as Map
         summary != null
         def summaryText = (((summary.paragraph as Map).rich_text as List)[0] as Map).text.content as String
@@ -523,7 +585,7 @@ class NotionPageBuilderTest extends Specification {
         def blocks = NotionPageBuilder.buildErrorBlocks(tasks, 10)
 
         then:
-        blocks.findAll { (it as Map).type == 'code' }.size() == 10
+        blocks.findAll { (it as Map).type == 'toggle' }.size() == 10
         !blocks.any { (it as Map).type == 'paragraph' }   // no summary
     }
 
@@ -550,11 +612,13 @@ class NotionPageBuilderTest extends Specification {
 
         when:
         def blocks = NotionPageBuilder.buildErrorBlocks([task], 10)
-        def code = blocks.find { (it as Map).type == 'code' } as Map
+        // The code block is now nested inside the toggle, so drill through.
+        def toggle = (blocks.find { (it as Map).type == 'toggle' } as Map).toggle as Map
+        def code = (toggle.children as List).find { (it as Map).type == 'code' } as Map
 
         then:
         def rt = (code.code as Map).rich_text as List
-        rt.size() >= 3   // 5000 char stderr + ~50 char header → at least 3 chunks
+        rt.size() >= 3   // 5000-char stderr → at least 3 chunks of 2000 chars each
         rt.every { ((it as Map).text as Map).content.toString().length() <= 2000 }
     }
 
@@ -613,21 +677,70 @@ class NotionPageBuilderTest extends Specification {
         NotionPageBuilder.buildPerProcessToggleChildren([:] as Map<String, Map>) == []
     }
 
-    def 'buildPerProcessToggleChildren produces one bulleted item per process'() {
+    def 'buildPerProcessToggleChildren produces a 3-col table with colored count chips and avg duration'() {
         given:
         def perProcess = [
-                'ALIGN': [succeeded: 10, failed: 0, cached: 2] as Map,
-                'QUANT': [succeeded: 5, failed: 1, cached: 0] as Map
+                'ALIGN': [succeeded: 10, failed: 0, cached: 2, avgMillis: 45_000L, durationCount: 10] as Map,
+                'QUANT': [succeeded: 5,  failed: 1, cached: 0, avgMillis: 90_000L, durationCount: 6]  as Map
         ] as Map
 
         when:
-        def items = NotionPageBuilder.buildPerProcessToggleChildren(perProcess)
+        def children = NotionPageBuilder.buildPerProcessToggleChildren(perProcess)
 
         then:
-        items.size() == 2
-        items.every { (it as Map).type == 'bulleted_list_item' }
-        def firstText = ((((items[0] as Map).bulleted_list_item as Map).rich_text as List)[0] as Map).text.content as String
-        firstText.contains('ALIGN')
+        // Single table block (containing header row + one row per process).
+        children.size() == 1
+        def table = children[0] as Map
+        table.type == 'table'
+        (table.table as Map).table_width == 3
+        def rows = (table.table as Map).children as List
+        rows.size() == 3   // header + 2 process rows
+
+        // Header row
+        def header = ((rows[0] as Map).table_row as Map).cells as List
+        ((header[0] as List)[0] as Map).text.content == 'Process'
+        ((header[1] as List)[0] as Map).text.content == 'Outcomes'
+        ((header[2] as List)[0] as Map).text.content == 'Avg duration'
+
+        // ALIGN row — name cell is code-styled, all-success means failed chip is gray
+        def alignCells = ((rows[1] as Map).table_row as Map).cells as List
+        ((alignCells[0] as List)[0] as Map).text.content == 'ALIGN'
+        ((alignCells[0] as List)[0] as Map).annotations.code == true
+        def alignOutcomes = alignCells[1] as List
+        def alignOutcomesText = alignOutcomes.collect { ((it as Map).text as Map).content as String }.join('')
+        alignOutcomesText.contains('✅ 10 succeeded')
+        alignOutcomesText.contains('❌ 0 failed')
+        alignOutcomesText.contains('💾 2 cached')
+        // The failed chip has color 'gray' because the count is zero (not bold)
+        def failedChip = alignOutcomes.find { ((it as Map).text as Map).content.toString().startsWith('❌') } as Map
+        (failedChip.annotations as Map).color == 'gray'
+        (failedChip.annotations as Map).bold != true
+        ((alignCells[2] as List)[0] as Map).text.content == '45s'
+
+        // QUANT row — 1 failure, so the failed chip is red + bold
+        def quantCells = ((rows[2] as Map).table_row as Map).cells as List
+        def quantOutcomes = quantCells[1] as List
+        def quantFailedChip = quantOutcomes.find { ((it as Map).text as Map).content.toString().startsWith('❌') } as Map
+        (quantFailedChip.annotations as Map).color == 'red'
+        (quantFailedChip.annotations as Map).bold == true
+        ((quantCells[2] as List)[0] as Map).text.content == '1m 30s'
+    }
+
+    def 'buildPerProcessToggleChildren renders a gray em-dash when no duration samples exist'() {
+        given:
+        def perProcess = [
+                'CACHED_ONLY': [succeeded: 0, failed: 0, cached: 4, avgMillis: 0L, durationCount: 0] as Map
+        ] as Map
+
+        when:
+        def children = NotionPageBuilder.buildPerProcessToggleChildren(perProcess)
+
+        then:
+        def rows = ((children[0] as Map).table as Map).children as List
+        def row = (rows[1] as Map).table_row as Map   // skip the header row
+        def avgCell = ((row.cells as List)[2] as List)
+        ((avgCell[0] as Map).text as Map).content == '—'
+        ((avgCell[0] as Map).annotations as Map).italic == true
     }
 
     // ─── page icon (set on create, patched on terminal transition) ────────
@@ -670,5 +783,234 @@ class NotionPageBuilderTest extends Specification {
 
         then:
         ((((payload.properties as Map)['Pipeline'] as Map).select as Map).name as String) == 'foo bar baz'
+    }
+
+    // ─── additional view builders ────────────────────────────────────────
+
+    def 'buildAdditionalViews produces 3 views — timeline, calendar, one chart — when all property IDs are present'() {
+        given:
+        def propIds = [
+            'Started'       : 'p-started',
+            'Ended'         : 'p-ended',
+            'Status'        : 'p-status',
+            'Pipeline'      : 'p-pipeline',
+            'Duration (min)': 'p-duration'
+        ] as Map<String, String>
+
+        when:
+        def views = NotionPageBuilder.buildAdditionalViews('db-1', 'ds-1', propIds, 'status')
+
+        then:
+        views.size() == 3
+        views.every { (it as Map).database_id == 'db-1' }
+        views.every { (it as Map).data_source_id == 'ds-1' }
+
+        // Timeline
+        def timeline = views[0] as Map
+        timeline.name == 'Timeline'
+        timeline.type == 'timeline'
+        (timeline.configuration as Map).date_property_id == 'p-started'
+        (timeline.configuration as Map).end_date_property_id == 'p-ended'
+
+        // Calendar
+        def calendar = views[1] as Map
+        calendar.name == 'Calendar'
+        calendar.type == 'calendar'
+        (calendar.configuration as Map).date_property_id == 'p-started'
+
+        // Only the preferred chart (status) is emitted — the other breakdown lives
+        // in the dashboard as a widget, so we avoid duplicating it here.
+        def statusChart = views[2] as Map
+        statusChart.name == 'Runs by Status'
+        statusChart.type == 'chart'
+        (statusChart.configuration as Map).chart_type == 'column'
+        ((statusChart.configuration as Map).x_axis as Map).property_id == 'p-status'
+        ((statusChart.configuration as Map).y_axis as Map).aggregator == 'count'
+    }
+
+    def 'buildAdditionalViews emits only the Duration chart when preferredChart=duration'() {
+        given:
+        def propIds = [
+            'Started'       : 'p-started',
+            'Ended'         : 'p-ended',
+            'Status'        : 'p-status',
+            'Pipeline'      : 'p-pipeline',
+            'Duration (min)': 'p-duration'
+        ] as Map<String, String>
+
+        when:
+        def views = NotionPageBuilder.buildAdditionalViews('db-1', 'ds-1', propIds, 'duration')
+
+        then:
+        views.size() == 3
+        def chart = views[2] as Map
+        chart.name == 'Duration by Pipeline'
+        // No Runs by Status chart — it's represented in the dashboard widget.
+        views.every { (it as Map).name != 'Runs by Status' }
+        def dCfg = chart.configuration as Map
+        (dCfg.x_axis as Map).property_id == 'p-pipeline'
+        (dCfg.y_axis as Map).property_id == 'p-duration'
+        (dCfg.stack_by as Map).property_id == 'p-status'
+    }
+
+    def 'buildAdditionalViews falls back to Duration chart when preferredChart=status but Status is missing'() {
+        given:
+        def propIds = [
+            'Started'       : 'p-started',
+            'Pipeline'      : 'p-pipeline',
+            'Duration (min)': 'p-duration'
+        ] as Map<String, String>
+
+        when:
+        def views = NotionPageBuilder.buildAdditionalViews('db-1', 'ds-1', propIds, 'status')
+
+        then:
+        views.size() == 3
+        def chart = views[2] as Map
+        chart.name == 'Duration by Pipeline'
+        // No stack_by since Status is absent
+        !(chart.configuration as Map).containsKey('stack_by')
+    }
+
+    def 'buildAdditionalViews gracefully omits views when property IDs are missing'() {
+        when: 'no property IDs at all'
+        def views = NotionPageBuilder.buildAdditionalViews('db', 'ds', [:] as Map<String, String>, 'status')
+
+        then:
+        views.isEmpty()
+    }
+
+    def 'buildAdditionalViews timeline omits end_date_property_id when Ended is missing'() {
+        given:
+        def propIds = ['Started': 'p-started'] as Map<String, String>
+
+        when:
+        def views = NotionPageBuilder.buildAdditionalViews('db', 'ds', propIds, 'status')
+
+        then:
+        views.size() == 2   // timeline + calendar only (no Status or Pipeline → no chart)
+        def timeline = views[0] as Map
+        timeline.type == 'timeline'
+        !(timeline.configuration as Map).containsKey('end_date_property_id')
+    }
+
+    // ─── dashboard builders ─────────────────────────────────────────────
+
+    def 'buildDashboardPayload produces a top-level dashboard view on the database'() {
+        when:
+        def payload = NotionPageBuilder.buildDashboardPayload('db-1', 'ds-1')
+
+        then:
+        payload.database_id == 'db-1'
+        payload.data_source_id == 'ds-1'
+        payload.type == 'dashboard'
+        payload.name == 'Dashboard'
+        // Widget attachment uses view_id, so the top-level dashboard must NOT carry one.
+        !payload.containsKey('view_id')
+    }
+
+    def 'buildDashboardWidgets produces 5 widgets when all property IDs are present'() {
+        given:
+        def propIds = [
+            'Started'       : 'p-started',
+            'Status'        : 'p-status',
+            'Pipeline'      : 'p-pipeline',
+            'Duration (min)': 'p-duration',
+            'Tasks failed'  : 'p-tasks-failed'
+        ] as Map<String, String>
+
+        when:
+        def widgets = NotionPageBuilder.buildDashboardWidgets('dash-1', 'ds-1', propIds)
+
+        then:
+        widgets.size() == 5
+        // All widgets parent on the dashboard's view_id, not the database_id.
+        widgets.every { (it as Map).view_id == 'dash-1' }
+        widgets.every { (it as Map).data_source_id == 'ds-1' }
+        widgets.every { !((it as Map).containsKey('database_id')) }
+
+        // 1. Status donut
+        def status = widgets[0] as Map
+        status.name == 'Runs by Status'
+        (status.configuration as Map).chart_type == 'donut'
+        ((status.configuration as Map).x_axis as Map).property_id == 'p-status'
+        ((status.configuration as Map).y_axis as Map).aggregator == 'count'
+
+        // 2. Duration by Pipeline (avg, stacked by Status)
+        def duration = widgets[1] as Map
+        duration.name == 'Duration by Pipeline'
+        def dCfg = duration.configuration as Map
+        dCfg.chart_type == 'column'
+        (dCfg.x_axis as Map).property_id == 'p-pipeline'
+        (dCfg.y_axis as Map).property_id == 'p-duration'
+        (dCfg.y_axis as Map).aggregator == 'average'
+        (dCfg.stack_by as Map).property_id == 'p-status'
+
+        // 3. Run volume over time (weekly count, stacked by status)
+        def volume = widgets[2] as Map
+        volume.name == 'Run volume (weekly)'
+        def vCfg = volume.configuration as Map
+        vCfg.chart_type == 'column'
+        (vCfg.x_axis as Map).type == 'date'
+        (vCfg.x_axis as Map).property_id == 'p-started'
+        (vCfg.x_axis as Map).group_by == 'week'
+        (vCfg.y_axis as Map).aggregator == 'count'
+        (vCfg.stack_by as Map).property_id == 'p-status'
+
+        // 4. Failed tasks trend (monthly sum)
+        def failed = widgets[3] as Map
+        failed.name == 'Failed tasks (monthly)'
+        def fCfg = failed.configuration as Map
+        fCfg.chart_type == 'line'
+        (fCfg.x_axis as Map).group_by == 'month'
+        (fCfg.y_axis as Map).aggregator == 'sum'
+        (fCfg.y_axis as Map).property_id == 'p-tasks-failed'
+
+        // 5. Avg duration trend (weekly average)
+        def avgDur = widgets[4] as Map
+        avgDur.name == 'Avg duration (weekly)'
+        def aCfg = avgDur.configuration as Map
+        aCfg.chart_type == 'line'
+        (aCfg.x_axis as Map).group_by == 'week'
+        (aCfg.y_axis as Map).aggregator == 'average'
+        (aCfg.y_axis as Map).property_id == 'p-duration'
+    }
+
+    def 'buildDashboardWidgets omits widgets whose required property IDs are missing'() {
+        given:
+        // Only Status is present — no Started, Pipeline, Duration, or Tasks failed.
+        def propIds = ['Status': 'p-status'] as Map<String, String>
+
+        when:
+        def widgets = NotionPageBuilder.buildDashboardWidgets('dash-1', 'ds-1', propIds)
+
+        then:
+        widgets.size() == 1
+        (widgets[0] as Map).name == 'Runs by Status'
+    }
+
+    def 'buildDashboardWidgets returns empty when no property IDs are available'() {
+        when:
+        def widgets = NotionPageBuilder.buildDashboardWidgets('dash-1', 'ds-1', [:] as Map<String, String>)
+
+        then:
+        widgets.isEmpty()
+    }
+
+    def 'buildDashboardWidgets Duration widget omits stack_by when Status is missing'() {
+        given:
+        def propIds = [
+            'Pipeline'      : 'p-pipeline',
+            'Duration (min)': 'p-duration'
+        ] as Map<String, String>
+
+        when:
+        def widgets = NotionPageBuilder.buildDashboardWidgets('dash-1', 'ds-1', propIds)
+
+        then:
+        widgets.size() == 1
+        def duration = widgets[0] as Map
+        duration.name == 'Duration by Pipeline'
+        !(duration.configuration as Map).containsKey('stack_by')
     }
 }
