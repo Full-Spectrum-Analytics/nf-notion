@@ -25,6 +25,7 @@ import nextflow.util.Duration
  *     parentPage     = '<page-id>'   // mutually exclusive with databaseId
  *     databaseId     = '<db-id>'     // mutually exclusive with parentPage
  *     databaseName   = 'Nextflow Runs'
+ *     preferredChart = 'status'    // 'status' or 'duration' — created first for free-tier visibility
  *     updateInterval = '15s'
  *     connectTimeout = '5s'
  *     readTimeout    = '30s'
@@ -45,12 +46,14 @@ class NotionConfig {
     static final Duration DEFAULT_READ_TIMEOUT = Duration.of('30s')
     static final int DEFAULT_STDERR_LINES = 50
     static final int DEFAULT_MAX_ERRORS = 10
+    static final String DEFAULT_PREFERRED_CHART = 'status'
 
     final boolean enabled
     final String token
     final String parentPage
     final String databaseId
     final String databaseName
+    final String preferredChart
     final Duration updateInterval
     final Duration connectTimeout
     final Duration readTimeout
@@ -65,6 +68,7 @@ class NotionConfig {
         this.parentPage = trim(cfg.parentPage as String)
         this.databaseId = trim(cfg.databaseId as String)
         this.databaseName = (cfg.databaseName as String) ?: DEFAULT_DATABASE_NAME
+        this.preferredChart = parsePreferredChart(cfg.preferredChart as String)
         this.updateInterval = toDuration(cfg.updateInterval, DEFAULT_UPDATE_INTERVAL)
         this.connectTimeout = toDuration(cfg.connectTimeout, DEFAULT_CONNECT_TIMEOUT)
         this.readTimeout = toDuration(cfg.readTimeout, DEFAULT_READ_TIMEOUT)
@@ -72,6 +76,14 @@ class NotionConfig {
         this.maxErrors = cfg.maxErrors != null ? (cfg.maxErrors as int) : DEFAULT_MAX_ERRORS
         this.includeConfig = cfg.includeConfig != null ? (cfg.includeConfig as boolean) : false
         this.dryRun = cfg.dryRun != null ? (cfg.dryRun as boolean) : false
+    }
+
+    private static String parsePreferredChart(String raw) {
+        if (!raw) return DEFAULT_PREFERRED_CHART
+        def val = raw.trim().toLowerCase()
+        if (val in ['status', 'duration']) return val
+        log.warn "nf-notion: unknown preferredChart '${raw}' — using '${DEFAULT_PREFERRED_CHART}' (valid: status, duration)"
+        return DEFAULT_PREFERRED_CHART
     }
 
     /**
@@ -134,6 +146,7 @@ class NotionConfig {
                 "parentPage=${parentPage}, " +
                 "databaseId=${databaseId}, " +
                 "databaseName=${databaseName}, " +
+                "preferredChart=${preferredChart}, " +
                 "updateInterval=${updateInterval}, " +
                 "stderrLines=${stderrLines}, " +
                 "maxErrors=${maxErrors}, " +

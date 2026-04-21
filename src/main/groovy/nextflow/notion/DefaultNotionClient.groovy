@@ -34,8 +34,17 @@ import java.time.Duration as JDuration
  * work natively — {@link HttpURLConnection} does not support PATCH.</p>
  *
  * <p><b>Fail-safe:</b> every public method logs and returns {@code null}/empty
- * on any error. Rate-limit responses (HTTP 429) are retried up to
- * {@link #MAX_RETRIES} times honouring the {@code Retry-After} header.</p>
+ * on any error.</p>
+ *
+ * <p><b>Retry policy:</b> transient failures — HTTP 429 rate-limit, HTTP
+ * 502/503/504 server errors, and {@link java.io.IOException}s from the HTTP
+ * client (connection resets, DNS hiccups, read timeouts) — are retried up to
+ * {@link #MAX_RETRIES} times. When the server provides a {@code Retry-After}
+ * header that wait is honoured (capped at 60s) with a small jitter; otherwise
+ * the client falls back to exponential backoff (500ms → 1s → 2s …, capped at
+ * 10s) with ±50% jitter to avoid thundering-herd retries across concurrent
+ * runs sharing one integration token. Permanent failures (401, 403, 4xx other
+ * than 429) short-circuit without retrying.</p>
  */
 @Slf4j
 @CompileStatic
@@ -132,6 +141,11 @@ class DefaultNotionClient implements NotionClient {
     }
 
     @Override
+    Map createView(Map body) {
+        return request('POST', '/views', body)
+    }
+
+    @Override
     Map updateView(String viewId, Map body) {
         if (!viewId) return null
         return request('PATCH', "/views/${viewId}", body)
@@ -155,33 +169,52 @@ class DefaultNotionClient implements NotionClient {
         int attempt = 0
         while (true) {
             try {
-                def result = doRequest(method, path, body)
-                if (result != null) return result
+                return doRequest(method, path, body)
             }
-            catch (RateLimitException rle) {
+            catch (RetryableException re) {
                 attempt++
                 if (attempt > MAX_RETRIES) {
-                    log.warn "nf-notion: rate-limited after ${MAX_RETRIES} retries — giving up on ${method} ${path}"
+                    log.warn "nf-notion: ${method} ${path} giving up after ${MAX_RETRIES} retries — ${re.reason}"
                     return null
                 }
-                def wait = rle.retryAfterSeconds > 0 ? rle.retryAfterSeconds : attempt
-                log.debug "nf-notion: 429 rate-limit, sleeping ${wait}s before retry ${attempt}/${MAX_RETRIES}"
-                try { Thread.sleep(wait * 1000L) } catch (InterruptedException ie) {
+                long waitMs = computeBackoffMillis(re, attempt)
+                log.debug "nf-notion: retrying ${method} ${path} in ${waitMs}ms (attempt ${attempt}/${MAX_RETRIES}, ${re.reason})"
+                try { Thread.sleep(waitMs) }
+                catch (InterruptedException ie) {
                     Thread.currentThread().interrupt()
                     return null
                 }
-                continue
             }
             catch (Exception e) {
                 log.warn "nf-notion: ${method} ${path} failed: ${e.message}"
                 log.debug('nf-notion: request failure', e)
                 return null
             }
-            return null
         }
     }
 
-    private Map doRequest(String method, String path, Map body) {
+    /**
+     * Compute the sleep in milliseconds before the next retry. Honours a
+     * server-provided {@code Retry-After} (capped at 60s) plus a little jitter;
+     * otherwise uses exponential backoff of 500ms · 2^(attempt-1) capped at 10s,
+     * with ±50% jitter. Protected so tests can override and return 0 to keep the
+     * suite fast.
+     */
+    protected long computeBackoffMillis(RetryableException re, int attempt) {
+        if (re.retryAfterSeconds > 0) {
+            long capped = Math.min(re.retryAfterSeconds, 60) * 1000L
+            return capped + jitterMillis(500L)
+        }
+        int shift = Math.min(attempt - 1, 5)
+        long base = Math.min(500L * (1L << shift), 10_000L)
+        return base + jitterMillis((long)(base / 2L))
+    }
+
+    private static long jitterMillis(long range) {
+        return range <= 0L ? 0L : (long)(Math.random() * range)
+    }
+
+    protected Map doRequest(String method, String path, Map body) {
         def builder = HttpRequest.newBuilder()
                 .uri(URI.create(API_BASE + path))
                 .timeout(readTimeout)
@@ -196,24 +229,40 @@ class DefaultNotionClient implements NotionClient {
         if (body != null) builder = builder.header('Content-Type', 'application/json')
         builder = builder.method(method, publisher)
 
-        def response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString())
+        HttpResponse<String> response
+        try {
+            response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString())
+        }
+        catch (java.io.IOException ioe) {
+            // Connection reset, DNS failure, read timeout, etc. — transient at the
+            // network layer; retry with backoff rather than blowing up the run.
+            throw new RetryableException(0, "network error (${ioe.class.simpleName}): ${ioe.message}")
+        }
+
         int code = response.statusCode()
 
         if (code == 429) {
-            def retryAfter = response.headers().firstValue('Retry-After').orElse(null)
-            int seconds = 0
-            try { seconds = retryAfter ? Integer.parseInt(retryAfter) : 0 } catch (NumberFormatException ignore) {}
-            throw new RateLimitException(seconds)
+            throw new RetryableException(parseRetryAfterSeconds(response), '429 rate-limited')
+        }
+        if (code == 502 || code == 503 || code == 504) {
+            // Notion occasionally 502s / 503s under load; Retry-After may or may not
+            // be set. Treat as transient — backoff kicks in on the null case.
+            throw new RetryableException(parseRetryAfterSeconds(response), "${code} transient server error")
         }
 
         def text = response.body() ?: ''
-
         if (code < 200 || code >= 300) {
             logApiError(method, path, code, text)
             return null
         }
         if (!text) return [:]
         return new JsonSlurper().parseText(text) as Map
+    }
+
+    private static int parseRetryAfterSeconds(HttpResponse<String> response) {
+        def raw = response.headers().firstValue('Retry-After').orElse(null)
+        if (!raw) return 0
+        try { return Integer.parseInt(raw.trim()) } catch (NumberFormatException ignore) { return 0 }
     }
 
     private void logApiError(String method, String path, int code, String text) {
@@ -242,9 +291,22 @@ class DefaultNotionClient implements NotionClient {
     /** Visible for tests. */
     protected boolean isPermanentlyFailed() { return permanentlyFailed }
 
-    /** Internal signal used to retry on HTTP 429. */
-    private static class RateLimitException extends RuntimeException {
+    /**
+     * Signal from {@link #doRequest} that the call failed transiently and should
+     * be retried. {@code retryAfterSeconds} comes from the server's
+     * {@code Retry-After} header when present (0 otherwise, meaning "use backoff").
+     * {@code reason} is a short human-readable tag included in retry log lines
+     * so operators can distinguish rate-limits from server flakes from network
+     * blips. Package-private so tests can simulate each retry cause.
+     */
+    @groovy.transform.PackageScope
+    static class RetryableException extends RuntimeException {
         final int retryAfterSeconds
-        RateLimitException(int retryAfterSeconds) { this.retryAfterSeconds = retryAfterSeconds }
+        final String reason
+        RetryableException(int retryAfterSeconds, String reason) {
+            super(reason)
+            this.retryAfterSeconds = retryAfterSeconds
+            this.reason = reason
+        }
     }
 }

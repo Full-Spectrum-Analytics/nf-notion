@@ -19,7 +19,13 @@ import groovy.transform.ToString
 @ToString(includeNames = true, ignoreNulls = true)
 class FailedTask {
     String process
+    /** Fully-qualified task name from Nextflow's trace, e.g. {@code "ALIGN (3)"}. */
+    String taskName
     Integer exitCode
+    /** 1-based attempt counter — {@code null} if the executor didn't emit one. */
+    Integer attempt
     String workDir
+    /** Wall-clock runtime in milliseconds; 0 when the task never started. */
+    long durationMillis
     String stderrTail
 }

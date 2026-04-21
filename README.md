@@ -8,20 +8,38 @@ Track [Nextflow](https://www.nextflow.io) workflow runs as live-updating pages i
 
 - Minimal config: two lines in `nextflow.config` is the happy path.
 - Never fail a workflow: every API call is wrapped; a broken Notion integration will only produce warnings in `.nextflow.log`.
-- Chart-ready schema: the auto-created database has numeric properties for duration and task counts, so you can build Notion database views, timelines, and (on Business/Enterprise plans) dashboards with charts.
+- Chart-ready schema: the auto-created database has numeric properties for duration and task counts, so you can build Notion database views, timelines, and (on Business/Enterprise plans) a pre-wired Dashboard with trend widgets.
+- Resilient under load: HTTP 429 rate-limits, 5xx server errors, and transient network failures are retried with exponential backoff and jitter (see [Reliability & rate limits](#reliability--rate-limits)).
 - No new dependencies: uses Nextflow's bundled HTTP and JSON.
+
+## Screenshots
+
+<!-- Drop PNGs into docs/screenshots/ to replace the broken image links below.
+     See docs/screenshots/README.md for the capture instructions + demo matrix. -->
+
+| | |
+|---|---|
+| ![Runs database](docs/screenshots/runs-database.png) | ![Dashboard](docs/screenshots/dashboard.png) |
+| *The `Nextflow Runs` database — one row per run, colored by status.* | *The auto-built Dashboard tab with 5 widgets (Business/Enterprise plans).* |
+| ![Single-run page](docs/screenshots/run-page.png) | ![Errors section](docs/screenshots/run-page-failure.png) |
+| *A single run page: status callout, Overview, copyable paths, live progress bar.* | *Errors section: one collapsible toggle per failed task with a semantic icon ([legend](#error-icon-legend)).* |
 
 ## What you get
 
 Every run creates a page with:
 
 - A live **status callout** at the top (Running / Succeeded / Failed / Cancelled) with task progress and elapsed time.
-- An **Overview** section: pipeline, revision, Nextflow version, launcher, work/output dirs, start time.
-- A live **Progress** paragraph: submitted / succeeded / cached / failed counters.
-- A collapsed **Per-process details** toggle (populated on completion) with succeeded / failed / cached counts per process — including subworkflow-qualified names like `GREETINGS:HELLO`.
+- An **Overview** table: pipeline, revision, Nextflow version, launcher, start time.
+- **Path code blocks** for Project dir / Work dir / Output dir — rendered as plain-text `code` blocks (not table cells) so Notion surfaces its hover "copy" button on each path.
+- A live **Progress** paragraph: a colored bar plus submitted / succeeded / cached / failed counters.
+- A collapsed **Per-process details** toggle (populated on completion) rendered as a 3-column table with colored count chips (green/red/blue, zero counts fade to gray) and an _Avg duration_ column per process — including subworkflow-qualified names like `GREETINGS:HELLO`.
+
+  ![Per-process table](docs/screenshots/per-process-table.png)
+  <!-- TODO: close-up of the Per-process toggle expanded. -->
+
 - A collapsed **Command line** toggle.
 - An optional **Configuration** toggle (opt-in via `includeConfig = true`).
-- An **Errors** section (only appears on failure) with one copy-friendly code block per failed task: process name, exit code, work dir, and stderr tail — designed so a bench scientist can copy-paste the whole block to their bioinformatician.
+- An **Errors** section (only appears on failure): one collapsible toggle per failed task, titled with a semantic icon derived from the exit code (see the [Error icon legend](#error-icon-legend)). Each toggle contains a compact metadata table (task name, attempt, exit, duration, work dir) and a `shell` code block with the stderr tail — designed so a bench scientist can expand one, copy the contents, and paste to their bioinformatician.
 - A **Seqera Platform** bookmark link (auto-detected; silently omitted if you don't use Tower).
 
 ## Requirements
@@ -78,6 +96,7 @@ All fields under `notion { }` are optional unless noted.
 | `databaseId`     | string   | —               | Existing database to write into. Mutually exclusive with `parentPage` |
 | `databaseName`   | string   | `Nextflow Runs` | Database title used when auto-creating |
 | `updateInterval` | duration | `15s`           | Throttle for live callout / progress updates (Notion API limit is 3 req/sec) |
+| `preferredChart` | string   | `status`        | Which standalone chart view to emit alongside the database — `status` (donut-ish) or `duration` (stacked column). Both breakdowns appear as widgets inside the Dashboard on paid plans. |
 | `connectTimeout` | duration | `5s`            | HTTP connect timeout |
 | `readTimeout`    | duration | `30s`           | HTTP read timeout |
 | `stderrLines`    | int      | `50`            | Lines of stderr tail kept per failed task in the Errors section |
@@ -167,20 +186,73 @@ notion {
 }
 ```
 
+## Error icon legend
+
+Failed-task toggles in the **Errors** section are titled with a semantic icon picked from the task's exit code. The icons map to conventions bench scientists and sysadmins already recognise:
+
+| Icon | Exit code | Usually means |
+|:---:|:---:|---|
+| 🧠 | `137` | SIGKILL from the OOM killer — the container/job ran out of memory |
+| ⏰ | `124` | GNU coreutils `timeout` default — the task exceeded its wall-time limit |
+| 🛑 | `143` | SIGTERM — often scheduler-initiated cancel (Slurm preemption, k8s eviction, etc.) |
+| ❌ | anything else or missing | Generic failure — consult the stderr code block inside the toggle |
+
+The icon is cosmetic: the full exit code is always shown in the toggle title (e.g. `🧠 QUANT · exit 137 · 1m 30s`), so you never have to memorise the legend.
+
+Wire a new code → icon mapping by editing [`errorIconFor`](src/main/groovy/nextflow/notion/NotionPageBuilder.groovy) — the function is pure and covered by a parametrised spec.
+
 ## Dashboards (Business / Enterprise plans)
 
-Notion dashboards require a paid workspace, but the auto-created database is chart-ready even without them — any numeric property can be summed, averaged, or plotted.
+![Dashboard tab](docs/screenshots/dashboard.png)
+<!-- TODO: capture Dashboard tab from a paid workspace; see docs/screenshots/README.md -->
 
-Once you have several runs recorded, in your _Nextflow Runs_ database:
+On paid workspaces the plugin also creates a top-level **Dashboard** view on the database with five widgets wired up against the run schema:
 
-1. Add a view → **Chart** → Bar → X: `Pipeline`, Y: `Duration (min)` (average) → _average run duration per pipeline_.
-2. Add a view → **Chart** → Line → X: `Started` (month), Y: `Tasks failed` (sum) → _failure volume over time_.
-3. Add a view → **Chart** → Donut → `Status` → _success / failure ratio_.
-4. Add a view → **Board** → Group by `Pipeline` → Color by `Status` → _kanban of recent runs_.
-5. Add a view → **Timeline** → Date: `Started` → _Gantt-style run history_.
-6. Add a view → **Table** → Filter `Status` is `Failed` → sort `Started` desc → _recent failures at a glance_.
+1. **Runs by Status** — donut, count grouped by `Status`.
+2. **Duration by Pipeline** — column, avg `Duration (min)` per `Pipeline`, stacked by `Status`.
+3. **Run volume (weekly)** — column, weekly count of runs grouped by `Started`, stacked by `Status`.
+4. **Failed tasks (monthly)** — line, monthly sum of `Tasks failed` over `Started`.
+5. **Avg duration (weekly)** — line, weekly average of `Duration (min)` over `Started`.
 
-For dashboards specifically: create a new page with `/dashboard`, drop each chart in. Stakeholders get a single link.
+**Free-tier workspaces** observe: the Dashboard tab still appears alongside the other views (the Notion API creates it regardless of plan), but widget contents aren't rendered in the UI until the workspace is upgraded. To avoid duplicating the same information across tabs, on all plans the plugin emits **only one standalone chart** — `Runs by Status` by default. Switch to the duration breakdown with:
+
+```groovy
+notion {
+    preferredChart = 'duration'   // or 'status' (default)
+}
+```
+
+![Standalone chart view](docs/screenshots/chart-view.png)
+<!-- TODO: capture the Runs by Status chart tab. -->
+
+The standalone **Timeline** and **Calendar** views created alongside the database work on every plan.
+
+## Reliability & rate limits
+
+Notion enforces **3 requests/second per integration token**. The plugin stays comfortably under that on a single run (≈0.13 req/sec at the default `updateInterval = 15s`), and it transparently retries transient failures so you don't have to.
+
+**Retry policy** (see [`DefaultNotionClient`](src/main/groovy/nextflow/notion/DefaultNotionClient.groovy)):
+
+| Trigger | Retry? | Backoff |
+|---|---|---|
+| `HTTP 429 Too Many Requests` | yes, up to 3× | Honours `Retry-After` (capped at 60s), + jitter |
+| `HTTP 502 / 503 / 504` | yes, up to 3× | Same as above; falls back to exponential if no `Retry-After` |
+| `IOException` (connection reset, DNS, read timeout) | yes, up to 3× | Exponential: 500ms → 1s → 2s (capped 10s) + ±50% jitter |
+| `HTTP 401 / 403` | no — short-circuits | The plugin flips a permanent-fail latch and stops retrying for this run |
+| `HTTP 404` | no | Usually a configuration bug (wrong `parentPage` / `databaseId`) — one warn log and move on |
+| Other 4xx | no | One warn log and move on |
+
+Retries happen inside the API client, so lifecycle code (`onFlowComplete`, live updates, etc.) never has to think about it. A retry that eventually gives up surfaces as a single `WARN nf-notion: <method> <path> giving up after 3 retries — <reason>` line and the plugin continues with subsequent calls.
+
+**Running in parallel.** Multiple concurrent Nextflow runs can safely point at the same Notion database:
+
+- Every run gets its own page + block IDs; no cross-run mutable state.
+- Each run's PATCH calls target only blocks it owns — no locking required.
+- Shared-token setups scale: each run averages ~0.13 req/sec, so ten concurrent runs sit at ~1.3 req/sec (under the 3/sec cap). Contention beyond that is absorbed by the retry policy above.
+
+One caveat: on the **very first run** for a new database, if two Nextflow processes hit the plugin within ~1 second of each other and the database doesn't exist yet, both will POST `/databases` and you'll end up with two identical-named databases. Mitigation: bootstrap the database with a single run, then pin `databaseId = '<id>'` in everyone's config — or just let one team member's run finish before others start.
+
+For strongest isolation under heavy shared use, give each user their own integration token. Each token has its own 3 req/sec bucket.
 
 ## Troubleshooting
 
@@ -190,7 +262,8 @@ For dashboards specifically: create a new page with `/dashboard`, drop each char
 | `401 unauthorized` | `token` wrong or expired. Re-copy from <https://www.notion.so/my-integrations>. |
 | Database created with only the Name column | The plugin couldn't apply the schema. Check logs for the HTTP error; delete the database and re-run. |
 | New plugin release references a property my existing database doesn't have | See [Upgrading an existing database](#upgrading-an-existing-database) — either switch `databaseName` for a fresh database, or add the property manually in Notion. |
-| Updates fall behind during massive parallel runs | Notion's global 3 req/sec limit. Increase `updateInterval` to `30s`. |
+| Updates fall behind during massive parallel runs | Notion's global 3 req/sec limit. The client retries transient failures automatically (see [Reliability & rate limits](#reliability--rate-limits)); if you still hit the ceiling, increase `updateInterval` to `30s` or issue each user their own integration token. |
+| `nf-notion: <method> <path> giving up after 3 retries` | A 429 / 5xx / network error persisted past three retries. The specific row may have missed a live-update tick but the final state is reconciled at `onFlowComplete`. |
 | No page created at all | Check `.nextflow.log` for `nf-notion:` lines — all failures are logged, never thrown. |
 
 ## Build and development

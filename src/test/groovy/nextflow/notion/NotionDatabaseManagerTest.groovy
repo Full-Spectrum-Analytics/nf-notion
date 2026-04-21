@@ -15,7 +15,7 @@ class NotionDatabaseManagerTest extends Specification {
         def mgr = new NotionDatabaseManager(client)
 
         when:
-        def id = mgr.resolveDataSourceId(null, 'db-configured', 'Nextflow Runs')
+        def id = mgr.resolveDataSourceId(null, 'db-configured', 'Nextflow Runs', 'status')
 
         then:
         1 * client.getDatabase('db-configured') >> [
@@ -31,7 +31,7 @@ class NotionDatabaseManagerTest extends Specification {
         def mgr = new NotionDatabaseManager(client)
 
         when:
-        def id = mgr.resolveDataSourceId('parent-page-1', null, 'Nextflow Runs')
+        def id = mgr.resolveDataSourceId('parent-page-1', null, 'Nextflow Runs', 'status')
 
         then:
         1 * client.getBlockChildren('parent-page-1') >> [
@@ -49,7 +49,7 @@ class NotionDatabaseManagerTest extends Specification {
         def mgr = new NotionDatabaseManager(client)
 
         when:
-        def id = mgr.resolveDataSourceId('parent-page-1', null, 'Nextflow Runs')
+        def id = mgr.resolveDataSourceId('parent-page-1', null, 'Nextflow Runs', 'status')
 
         then:
         1 * client.getBlockChildren('parent-page-1') >> []
@@ -88,6 +88,53 @@ class NotionDatabaseManagerTest extends Specification {
             (props[0] as Map).property_id == 'title' &&
             (props[1] as Map).property_id == 'p1'
         }) >> [id: 'view-1']
+        // Additional views: timeline, calendar, 1 chart (preferred) = 3 createView calls.
+        // The non-preferred chart is omitted — that breakdown already appears as a
+        // dashboard widget, so we don't duplicate it as a standalone view.
+        3 * client.createView({ Map body ->
+            body.database_id == 'db-new' && body.data_source_id == 'ds-new' && body.type != 'dashboard'
+        }) >> [id: 'view-new']
+        // Dashboard creation (enterprise-tier): 1 top-level dashboard view
+        1 * client.createView({ Map body ->
+            body.database_id == 'db-new' && body.type == 'dashboard'
+        }) >> [id: 'dashboard-1']
+        // Dashboard widgets (all property IDs present): 5 widget views, each via view_id
+        5 * client.createView({ Map body ->
+            body.view_id == 'dashboard-1' && body.data_source_id == 'ds-new' && !body.containsKey('database_id')
+        }) >> [id: 'widget-new']
+        id == 'ds-new'
+    }
+
+    def 'resolveDataSourceId continues gracefully when dashboard creation is rejected (free tier)'() {
+        given:
+        def client = Mock(NotionClient)
+        def mgr = new NotionDatabaseManager(client)
+
+        when:
+        def id = mgr.resolveDataSourceId('parent-page-1', null, 'Nextflow Runs', 'status')
+
+        then:
+        1 * client.getBlockChildren('parent-page-1') >> []
+        1 * client.createDatabase(_) >> [id: 'db-new']
+        1 * client.getDatabase('db-new') >> [id: 'db-new', data_sources: [[id: 'ds-new', name: 'Main']]]
+        1 * client.getDataSource('ds-new') >> [
+            id: 'ds-new',
+            properties: [
+                'Run ID'         : [id: 'title', type: 'title'],
+                'Status'         : [id: 'p3',    type: 'select'],
+                'Started'        : [id: 'p4',    type: 'date'],
+                'Pipeline'       : [id: 'p1',    type: 'select'],
+                'Duration (min)' : [id: 'p6',    type: 'number']
+            ]
+        ]
+        1 * client.listViews('db-new') >> [[id: 'view-1', type: 'table']]
+        1 * client.updateView('view-1', _) >> [id: 'view-1']
+        // Non-dashboard additional views succeed
+        (1.._) * client.createView({ Map body -> body.type != 'dashboard' }) >> [id: 'view-ok']
+        // Dashboard creation returns null (simulating a free-tier 400)
+        1 * client.createView({ Map body -> body.type == 'dashboard' }) >> null
+        // No widget posts should follow a null dashboard
+        0 * client.createView({ Map body -> body.containsKey('view_id') })
         id == 'ds-new'
     }
 
@@ -97,7 +144,7 @@ class NotionDatabaseManagerTest extends Specification {
         def mgr = new NotionDatabaseManager(client)
 
         when:
-        def id = mgr.resolveDataSourceId('parent-page-1', null, 'Nextflow Runs')
+        def id = mgr.resolveDataSourceId('parent-page-1', null, 'Nextflow Runs', 'status')
 
         then:
         1 * client.getBlockChildren('parent-page-1') >> []
@@ -114,7 +161,7 @@ class NotionDatabaseManagerTest extends Specification {
         def mgr = new NotionDatabaseManager(client)
 
         when:
-        def id = mgr.resolveDataSourceId(null, 'db-multi', 'ignored')
+        def id = mgr.resolveDataSourceId(null, 'db-multi', 'ignored', 'status')
 
         then:
         1 * client.getDatabase('db-multi') >> [
@@ -133,7 +180,7 @@ class NotionDatabaseManagerTest extends Specification {
         def mgr = new NotionDatabaseManager(client)
 
         when:
-        def id = mgr.resolveDataSourceId(null, 'db-bad', 'ignored')
+        def id = mgr.resolveDataSourceId(null, 'db-bad', 'ignored', 'status')
 
         then:
         1 * client.getDatabase('db-bad') >> [id: 'db-bad']
@@ -146,7 +193,7 @@ class NotionDatabaseManagerTest extends Specification {
         def mgr = new NotionDatabaseManager(client)
 
         when:
-        def id = mgr.resolveDataSourceId(null, 'db-gone', 'ignored')
+        def id = mgr.resolveDataSourceId(null, 'db-gone', 'ignored', 'status')
 
         then:
         1 * client.getDatabase('db-gone') >> null

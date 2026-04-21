@@ -47,13 +47,13 @@ class NotionDatabaseManager {
      * Resolves the {@code data_source_id} to use as the parent when creating
      * pages for this run. See class javadoc for resolution order.
      */
-    String resolveDataSourceId(String parentPage, String databaseId, String databaseName) {
+    String resolveDataSourceId(String parentPage, String databaseId, String databaseName, String preferredChart) {
         boolean[] created = [false]
         def dbId = resolveDatabaseId(parentPage, databaseId, databaseName, created)
         if (!dbId) return null
         def dsId = firstDataSourceId(dbId)
         if (dsId && created[0]) {
-            configureDefaultView(dbId, dsId)
+            configureDefaultView(dbId, dsId, preferredChart)
         }
         return dsId
     }
@@ -110,12 +110,12 @@ class NotionDatabaseManager {
     }
 
     /**
-     * Configures the default table view's column order to match
-     * {@link NotionPageBuilder#COLUMN_ORDER}. Best-effort — failures
-     * only produce a debug log (the database is still usable, just
-     * with Notion's default alphabetical column order).
+     * Configures the default table view's column order and creates additional
+     * views (timeline, calendar, charts) for the newly created database.
+     * Best-effort — failures only produce a debug log; the database is still
+     * usable with Notion's default alphabetical column order.
      */
-    private void configureDefaultView(String databaseId, String dataSourceId) {
+    private void configureDefaultView(String databaseId, String dataSourceId, String preferredChart) {
         try {
             // Property IDs live on the data source object (GET /data_sources/{id})
             def ds = client.getDataSource(dataSourceId)
@@ -132,36 +132,113 @@ class NotionDatabaseManager {
                 return
             }
 
-            // Find the auto-created default view
-            def views = client.listViews(databaseId)
-            if (!views) {
-                log.debug 'nf-notion: no views found for database — skipping view configuration'
-                return
-            }
-            def defaultView = views[0] as Map
-            def viewId = defaultView?.id as String
-            if (!viewId) return
+            // 1. Configure the default table view's column order
+            configureTableColumnOrder(databaseId, propIds)
 
-            // Build the properties array in our desired column order
-            def viewProps = [] as List<Map>
-            for (String colName : NotionPageBuilder.COLUMN_ORDER) {
-                def propId = propIds[colName]
-                if (propId) {
-                    viewProps << [property_id: propId, visible: true]
-                }
-            }
-            if (!viewProps) return
+            // 2. Create additional views (timeline, calendar, charts)
+            createAdditionalViews(databaseId, dataSourceId, propIds, preferredChart)
 
-            client.updateView(viewId, [
-                configuration: [
-                    type      : 'table',
-                    properties: viewProps
-                ]
-            ])
-            log.debug "nf-notion: configured default view column order for database ${databaseId}"
+            // 3. Create the dashboard + widgets (enterprise-tier feature, best-effort).
+            //    Free-tier workspaces reject the dashboard POST — the standalone
+            //    chart views created above remain as the visible fallback.
+            createDashboard(databaseId, dataSourceId, propIds)
+
         } catch (Exception e) {
             log.debug "nf-notion: view configuration failed (non-fatal): ${e.message}"
         }
+    }
+
+    private void configureTableColumnOrder(String databaseId, Map<String, String> propIds) {
+        def views = client.listViews(databaseId)
+        if (!views) {
+            log.debug 'nf-notion: no views found for database — skipping column order'
+            return
+        }
+        def defaultView = views[0] as Map
+        def viewId = defaultView?.id as String
+        if (!viewId) return
+
+        def viewProps = [] as List<Map>
+        for (String colName : NotionPageBuilder.COLUMN_ORDER) {
+            def propId = propIds[colName]
+            if (propId) {
+                viewProps << [property_id: propId, visible: true]
+            }
+        }
+        if (!viewProps) return
+
+        client.updateView(viewId, [
+            configuration: [
+                type      : 'table',
+                properties: viewProps
+            ]
+        ])
+        log.debug "nf-notion: configured default view column order for database ${databaseId}"
+    }
+
+    private void createAdditionalViews(String databaseId, String dataSourceId,
+                                       Map<String, String> propIds, String preferredChart) {
+        def viewPayloads = NotionPageBuilder.buildAdditionalViews(databaseId, dataSourceId, propIds, preferredChart)
+        int created = 0
+        for (Map payload : viewPayloads) {
+            try {
+                def result = client.createView(payload)
+                if (result) {
+                    created++
+                    log.debug "nf-notion: created view '${payload.name}'"
+                } else {
+                    log.debug "nf-notion: failed to create view '${payload.name}' — skipping"
+                }
+            } catch (Exception e) {
+                log.debug "nf-notion: failed to create view '${payload.name}': ${e.message}"
+            }
+        }
+        if (created > 0) {
+            log.info "nf-notion: created ${created} additional view${created > 1 ? 's' : ''} (Timeline, Calendar, Chart)"
+        }
+    }
+
+    /**
+     * Creates a top-level dashboard view and attaches chart + trend widgets to it.
+     * Dashboards are a paid-plan Notion feature; on free-tier workspaces the
+     * {@code POST /views} call with {@code type=dashboard} is rejected. This
+     * method swallows that failure — the free-tier standalone chart views already
+     * created by {@link #createAdditionalViews} remain the visible fallback.
+     */
+    private void createDashboard(String databaseId, String dataSourceId, Map<String, String> propIds) {
+        def dashboard
+        try {
+            dashboard = client.createView(NotionPageBuilder.buildDashboardPayload(databaseId, dataSourceId))
+        } catch (Exception e) {
+            log.debug "nf-notion: dashboard creation failed (non-fatal, likely free-tier workspace): ${e.message}"
+            return
+        }
+        if (!dashboard) {
+            log.debug 'nf-notion: dashboard not created (likely free-tier workspace) — standalone chart views remain available'
+            return
+        }
+        def dashboardId = dashboard.id as String
+        if (!dashboardId) {
+            log.debug 'nf-notion: dashboard response missing id — skipping widget creation'
+            return
+        }
+
+        def widgetPayloads = NotionPageBuilder.buildDashboardWidgets(dashboardId, dataSourceId, propIds)
+        int created = 0
+        for (Map payload : widgetPayloads) {
+            try {
+                def result = client.createView(payload)
+                if (result) {
+                    created++
+                    log.debug "nf-notion: created dashboard widget '${payload.name}'"
+                } else {
+                    log.debug "nf-notion: failed to create dashboard widget '${payload.name}' — skipping"
+                }
+            } catch (Exception e) {
+                log.debug "nf-notion: failed to create dashboard widget '${payload.name}': ${e.message}"
+            }
+        }
+        log.info "nf-notion: created dashboard with ${created} widget${created == 1 ? '' : 's'}"
     }
 
     private static void extractPropertyIds(Map rawProps, Map<String, String> out) {

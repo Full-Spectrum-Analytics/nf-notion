@@ -59,6 +59,9 @@ interface NotionClient {
      */
     List<Map> listViews(String databaseId)
 
+    /** {@code POST /views} — creates a new view (table, timeline, chart, etc.). Returns the view, or null. */
+    Map createView(Map body)
+
     /** {@code PATCH /views/{view_id}} — updates a view's configuration. Returns the view, or null. */
     Map updateView(String viewId, Map body)
 
